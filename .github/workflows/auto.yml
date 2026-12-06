@@ -20,7 +20,7 @@ jobs:
     steps:
       # 1️⃣ 拉取仓库
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # 2️⃣ 下载原作者 sgmodule
       # 下载失败（原作者删文件/删库/网络异常）时进入保留模式：
@@ -35,12 +35,8 @@ jobs:
             echo "upstream_available=false" >> $GITHUB_OUTPUT
           fi
 
-      # 3️⃣ 安装 Python（稳定版本）
-      - name: Setup Python
-        if: steps.download.outputs.upstream_available == 'true'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.10"
+      # 3️⃣ Python 由 runner 预装（convert.py 只用标准库），不再单独安装，
+      # 顺带消除 setup-python 的 Node.js 20 弃用警告
 
       # 4️⃣ 执行转换脚本
       - name: Build list
