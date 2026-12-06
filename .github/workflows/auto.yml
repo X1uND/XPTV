@@ -2,15 +2,20 @@ name: XPTV Auto Build
 
 on:
   schedule:
-    - cron: "0 */2 * * *"   # 每2小时
+    - cron: "17 */6 * * *"   # 每6小时（错开整点）
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: xptv-auto-build
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       # 1️⃣ 拉取仓库
@@ -18,25 +23,42 @@ jobs:
         uses: actions/checkout@v4
 
       # 2️⃣ 下载原作者 sgmodule
+      # 下载失败（原作者删文件/删库/网络异常）时进入保留模式：
+      # 跳过转换与提交，现有的 XPTV.list 原样保留，绝不覆盖。
       - name: Download upstream sgmodule
+        id: download
         run: |
-          curl -L -o xptv.sgmodule https://raw.githubusercontent.com/fangkuia/XPTV/main/X/xptv.sgmodule
+          if curl -fL -o xptv.sgmodule https://raw.githubusercontent.com/fangkuia/XPTV/main/X/xptv.sgmodule; then
+            echo "upstream_available=true" >> $GITHUB_OUTPUT
+          else
+            echo "Upstream sgmodule unavailable. Preserving existing XPTV.list."
+            echo "upstream_available=false" >> $GITHUB_OUTPUT
+          fi
 
       # 3️⃣ 安装 Python（稳定版本）
       - name: Setup Python
+        if: steps.download.outputs.upstream_available == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.10"
 
       # 4️⃣ 执行转换脚本
       - name: Build list
+        if: steps.download.outputs.upstream_available == 'true'
         run: |
           python convert.py
 
       # 5️⃣ 检查是否有变化（关键）
+      # 空列表保护：转换结果为 0 条规则时视为上游异常
+      # （例如文件结构大改导致一条都匹配不到），不提交，
+      # 保留现有 XPTV.list，避免把规则集清空。
       - name: Check changes
+        if: steps.download.outputs.upstream_available == 'true'
         run: |
-          if git diff --quiet; then
+          if [ ! -s XPTV.list ]; then
+            echo "Generated list is empty. Treating as upstream anomaly, preserving existing list."
+            echo "changed=false" >> $GITHUB_ENV
+          elif git diff --quiet; then
             echo "changed=false" >> $GITHUB_ENV
           else
             echo "changed=true" >> $GITHUB_ENV
@@ -51,3 +73,57 @@ jobs:
           git add XPTV.list
           git commit -m "auto: update XPTV list"
           git push
+
+      # 7️⃣ 40 天维护仓库活动
+      # 本仓库之前没有 heartbeat：上游列表长期不变 → 仓库
+      # 60 天无活动 → 定时被 GitHub 自动禁用（已发生过）。
+      # heartbeat 文件：.github/sync-heartbeat
+      # 距上次 >= 40 天就提交一次，把活动时钟续上。
+      - name: Keep repository active
+        if: always()
+        run: |
+          echo "=== Check 40-day repository activity ==="
+
+          git config user.name "github-actions"
+          git config user.email "github-actions@github.com"
+
+          HEARTBEAT_FILE=".github/sync-heartbeat"
+
+          mkdir -p .github
+
+          if [ -f "$HEARTBEAT_FILE" ]; then
+            LAST_HEARTBEAT=$(cat "$HEARTBEAT_FILE")
+            LAST_HEARTBEAT_TS=$(
+              date -d "$LAST_HEARTBEAT" +%s 2>/dev/null || echo 0
+            )
+          else
+            LAST_HEARTBEAT_TS=0
+          fi
+
+          NOW_TS=$(date +%s)
+
+          if [ "$LAST_HEARTBEAT_TS" -eq 0 ]; then
+            DAYS=999
+          else
+            DAYS=$(( (NOW_TS - LAST_HEARTBEAT_TS) / 86400 ))
+          fi
+
+          echo "Days since last heartbeat: ${DAYS}"
+
+          if [ "$DAYS" -ge 40 ]; then
+            NOW_UTC=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+            echo "Creating heartbeat: ${NOW_UTC}"
+
+            printf '%s\n' "$NOW_UTC" > "$HEARTBEAT_FILE"
+
+            git add "$HEARTBEAT_FILE"
+
+            git commit -m "chore: keep repository active"
+
+            git push origin HEAD
+
+            echo "Heartbeat commit created."
+          else
+            echo "No heartbeat required."
+          fi
